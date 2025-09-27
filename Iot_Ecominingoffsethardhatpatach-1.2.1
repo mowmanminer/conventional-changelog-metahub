@@ -1,0 +1,219 @@
+Let’s wire this up, Caesar. You dropped the OpenWeather One Call 3.0 link—perfect fuel for an IoT eco-mining control stack. I’ll give you: what the API actually delivers, how to keep costs under control, and a turnkey microservice you can drop into your mowmanminer patch kit to start making weather-aware decisions (cooling, uptime, fan curves, power planning) right now.
+
+What One Call 3.0 gives us (and what it costs)
+
+Datasets: current weather, minutely (1h), hourly (48h), daily (8d), and gov’t weather alerts, plus timestamped historical/forward windows and daily aggregations. 
+
+Plan: it’s a separate “One Call by Call” subscription; free tier ~1,000 calls/day (site also mentions 2,000 default after subscribe—control it in Billing). Overages are $0.0015/call. Credit card required to activate, but free if under the cap. 
+
+Params you’ll use every time: lat, lon, appid, optional exclude, units (standard|metric|imperial), lang. 
+
+
+> Why we care: Weather drives cooling loads, rig derating, solar output forecasts, icing/heat shutdowns, air quality filters, and crew scheduling. We can translate forecasts to kWh, fan RPM, and profitability windows per site.
+
+
+
+
+---
+
+Architecture: weather-aware eco-mining control loop
+
+Edge (rig site)
+
+Sensor hub (Temp/Humidity/PM2.5/Baro), smart PDUs, fan controllers
+
+MQTT → site/<id>/telemetry (1–5s cadence)
+
+Local policy (failsafe): if ambient > threshold, derate or pause
+
+
+Core services
+
+1. Weather microservice (below) hits One Call 3.0, caches per lat/lon with TTLs (current: 2–5 min; hourly: 30–60 min; daily: 12–24 h).
+
+
+2. Forecaster converts weather to thermal budget and kW/cost curves (optionally considers power price feed).
+
+
+3. Scheduler triggers “boost” windows (cool nights, dry air) and maintenance windows (heat waves, storms).
+
+
+4. Rules engine: if alerts (heat advisory, storm) → raise risk score, pre-cool, or roll rigs to low-power mode.
+
+
+5. Data lake: TimescaleDB or InfluxDB for telemetry + forecast joins; Grafana/Dashboards.
+
+
+
+Cost control
+
+One Call 3.0 pay-per-call demands aggressive caching + coalescing calls for nearby sites. Keep a geohash bin (e.g., 7–8 precision) so clustered sites share one fetch. Enforce a per-region rate limit (e.g., max 1 call/10 min). Free tier math: 1,000 calls/day ≈ 1 fetch every ~1.4 minutes total; with geobins, you can cover dozens of sites. 
+
+
+
+---
+
+Turnkey microservice (drop-in for your mowmanminer kit)
+
+1) Env
+
+OWM_API_KEY=your_key_here
+OWM_UNITS=metric        # or imperial|standard
+OWM_LANG=en
+
+2) Service (Node/Express + cache)
+
+// src/weather.js
+import express from 'express';
+import fetch from 'node-fetch';
+import crypto from 'node:crypto';
+
+const router = express.Router();
+
+// in-memory cache: { key: { expires: ts, data } }
+const cache = new Map();
+const TTL = {
+  current: 2 * 60 * 1000,   // 2 min
+  hourly: 45 * 60 * 1000,   // 45 min
+  daily: 12 * 60 * 60 * 1000 // 12 h
+};
+
+function k(lat, lon, parts) {
+  return crypto.createHash('md5')
+    .update(`${lat.toFixed(3)},${lon.toFixed(3)}|${parts}`)
+    .digest('hex');
+}
+
+async function oneCall({ lat, lon, exclude = '' }) {
+  const base = 'https://api.openweathermap.org/data/3.0/onecall';
+  const url = new URL(base);
+  url.searchParams.set('lat', lat);
+  url.searchParams.set('lon', lon);
+  url.searchParams.set('appid', process.env.OWM_API_KEY);
+  if (exclude) url.searchParams.set('exclude', exclude);
+  if (process.env.OWM_UNITS) url.searchParams.set('units', process.env.OWM_UNITS);
+  if (process.env.OWM_LANG) url.searchParams.set('lang', process.env.OWM_LANG);
+  const res = await fetch(url.toString(), { timeout: 10_000 });
+  if (!res.ok) throw new Error(`OWM ${res.status}`);
+  return res.json();
+}
+
+// GET /weather?lat=..&lon=..&parts=current,hourly,daily,alerts
+router.get('/weather', async (req, res) => {
+  try {
+    const lat = Number(req.query.lat);
+    const lon = Number(req.query.lon);
+    const parts = String(req.query.parts || 'current,hourly,daily,alerts');
+    if (!lat || !lon) return res.status(400).json({ error: 'lat/lon required' });
+
+    // derive exclude from requested 'parts'
+    const all = ['current','minutely','hourly','daily','alerts'];
+    const want = parts.split(',').map(s => s.trim());
+    const exclude = all.filter(x => !want.includes(x)).join(',');
+
+    const key = k(lat, lon, parts);
+    const now = Date.now();
+    const ttl = want.includes('current') ? TTL.current
+      : want.includes('hourly') ? TTL.hourly
+      : TTL.daily;
+
+    const hit = cache.get(key);
+    if (hit && hit.expires > now) return res.json({ cached: true, ...hit.data });
+
+    const data = await oneCall({ lat, lon, exclude });
+    cache.set(key, { expires: now + ttl, data });
+    res.json({ cached: false, ...data });
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
+
+export default router;
+
+3) Wire it into your server
+
+// src/index.js (add)
+import weather from './weather.js';
+app.use('/api', weather);
+
+4) Example calls
+
+GET /api/weather?lat=36.17&lon=-115.14&parts=current,hourly,daily,alerts
+Returns current, 48h hourly, 8-day daily, alerts (we exclude minutely by default to save calls). Dataset structure aligns with One Call 3.0. 
+
+
+
+---
+
+Control logic you can use immediately
+
+A) Cooling plan from forecast
+
+// pseudo-logic: pick tonight's coolest 6h window for boost hashing
+const coolestWindow = (hourly) => {
+  const next24 = hourly.slice(0, 24);
+  let best = { i: 0, avg: Infinity };
+  for (let i = 0; i <= next24.length - 6; i++) {
+    const avg = next24.slice(i, i+6).reduce((a,h)=>a+h.temp,0)/6;
+    if (avg < best.avg) best = { i, avg };
+  }
+  return { startHourOffset: best.i, avgC: best.avg };
+};
+
+B) Risk model from alerts & humidity
+
+If alerts[].event contains Heat Advisory/Excessive Heat, enforce maxRPM cap and hashrate derate for the alert window.
+
+If dew point high + PM2.5 sensors elevated → boost filtration, shorten intake duty cycle.
+
+If wind/gusts exceed threshold → pre-cool indoor mass, reduce outside air mix.
+(Alerts are in One Call; dew point included in current/hourly dataset.) 
+
+
+C) Scheduling
+
+Use daily highs to plan crew visits; avoid peak heat.
+
+Link your power price API to the same scheduler to strike the cool & cheap intersection.
+
+
+
+---
+
+Front-end & dashboards
+
+Grafana panels: weather now, 48h temp/DP/wind/alerts overlayed with rig temps and fan RPM.
+
+Farcaster/Discord bot posts “Boost Window” cards nightly for ops.
+
+Fail-quiet UX: if API quota hit, keep last good forecast (TTL) and fall back to local sensor-only policy.
+
+
+
+---
+
+API hygiene & migration notes
+
+2.5 is closed; use 3.0 endpoints (/data/3.0/onecall). 
+
+Use exclude to shrink payloads (saves bandwidth & parsing). Units/lang are standard OpenWeather params. 
+
+Set your daily call cap in Billing to hard-stop surprises (e.g., 900/day). 
+
+
+
+---
+
+Why this wins
+
+Operational alpha: weather-aware throttling keeps rigs profitable and alive in heat spikes.
+
+Cost control: geohash caching + sensible TTLs keep you under the free tier until scale. 
+
+Investor-ready: shows a clean, deterministic loop from forecast → action → savings.
+
+Composable: drop this microservice into mowmanminer-patch-1 and you’ve got a real, live “weather-tuned” rig manager.
+
+
+If you want, I’ll extend the patch kit with this weather service pre-wired, plus a Grafana dashboard JSON and a geohash cache module to share calls across nearby sites. Then we can broadcast “Boost Windows” in Discord with a single webhook and flex it on stream.
+
